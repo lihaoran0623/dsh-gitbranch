@@ -1,0 +1,3 @@
+- insert:
+    - id: git-branch
+      name: '@local/dsh-git-branch'

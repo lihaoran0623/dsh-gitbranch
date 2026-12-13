@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Git branch manager",
+    "description": "View and switch local branches and pull remote updates from the left of the composer toolbar, with operation results. Pull is fast-forward only; changes are never forcibly overwritten or automatically stashed."
+  }
+}
