@@ -280,10 +280,10 @@ test('unload and caller cancellation terminate active execFile process groups', 
   assert.equal((await active).reason, 'cancelled');
 });
 
-async function httpFixture(t, service, initialConnection) {
-  let connection = initialConnection;
-  const handler = createHttpHandler({ get: (key) => key === 'connection' ? connection : undefined }, service);
-  const server = createServer(handler);
+async function httpFixture(t, service, initialPeer, handler = createHttpHandler(service)) {
+  let peer = initialPeer;
+  // WebServer authenticates before dispatch and supplies the admitted Peer.
+  const server = createServer((req, res) => handler(req, res, peer));
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   t.after(() => new Promise((r) => server.close(r)));
   const call = (method, path, body, headers = {}) => new Promise((resolveResponse, reject) => {
@@ -293,22 +293,41 @@ async function httpFixture(t, service, initialConnection) {
     });
     req.on('error', reject); if (body !== undefined) req.write(body); req.end();
   });
-  return { call, setConnection: (value) => { connection = value; } };
+  return { call, setPeer: (value) => { peer = value; } };
 }
-const owner = { admit: () => ({ peer: { principal: { kind: 'owner' }, signal: new AbortController().signal } }) };
+const owner = { principal: { kind: 'owner' }, signal: new AbortController().signal };
 const jsonHeaders = { 'content-type': 'application/json', 'x-dsh-git-branch': '1' };
 
-test('HTTP fails closed for missing connection, unauthorized and non-owner peers with no service call', async (t) => {
+test('HTTP fails closed for missing, revoked and non-owner admitted peers with no service call', async (t) => {
   let calls = 0;
   const h = await httpFixture(t, { run: () => { calls++; return { ok: true }; } }, undefined);
-  for (const [connection, status, reason] of [[undefined, 503, 'authentication-unavailable'], [{ requestRejection: () => undefined }, 503, 'authentication-unavailable'], [{ admit: () => ({ rejection: 401 }) }, 401, 'unauthorized'], [{ admit: () => ({ peer: { principal: { kind: 'guest' } } }) }, 403, 'forbidden'], [{ admit: () => ({}) }, 403, 'forbidden']]) {
-    h.setConnection(connection);
+  const revoked = new AbortController(); revoked.abort();
+  for (const [peer, status, reason] of [
+    [undefined, 503, 'authentication-unavailable'],
+    [{ ...owner, signal: revoked.signal }, 401, 'unauthorized'],
+    [{ ...owner, principal: { kind: 'guest' } }, 403, 'forbidden'],
+    [{ signal: owner.signal }, 403, 'forbidden'],
+  ]) {
+    h.setPeer(peer);
     for (const method of ['GET', 'POST']) {
       const response = await h.call(method, '/_dsh/git-branch?session=current', method === 'POST' ? '{}' : undefined, jsonHeaders);
       assert.equal(response.status, status); assert.equal(response.body.reason, reason);
     }
   }
   assert.equal(calls, 0);
+});
+
+test('HTTP forwards the admitted Peer signal for reads and mutations', async (t) => {
+  const invocations = [];
+  const h = await httpFixture(t, { run: async (...args) => { invocations.push(args); return { ok: true }; } }, owner);
+  assert.equal((await h.call('GET', '/_dsh/git-branch?session=current&action=branches')).body.ok, true);
+  assert.equal((await h.call('POST', '/_dsh/git-branch', JSON.stringify({ sessionId: 'current', action: 'pull' }), jsonHeaders)).body.ok, true);
+  assert.deepEqual(invocations.map((args) => args.slice(0, 2)), [
+    ['current', { action: 'branches' }],
+    ['current', { action: 'pull' }],
+  ]);
+  assert.equal(invocations[0][2], owner.signal);
+  assert.equal(invocations[1][2], owner.signal);
 });
 
 test('HTTP mutation rejects absent header, wrong content type, invalid JSON, oversized byte bodies and invalid fields', async (t) => {
@@ -396,10 +415,14 @@ test('failed Git operation preserves bounded stderr and outcome when refresh als
   assert.equal(await git(f.repo, 'branch', '--show-current'), 'main');
 });
 
-test('plugin provides the shared service, exact HTTP and tool registrations with effect cleanup', async () => {
+test('plugin uses the WebServer Peer without connection injection and cleans up registrations', async (t) => {
+  const f = await fixture(t);
   const effects = []; const registrations = {}; let provided;
   const ctx = {
-    get: () => undefined,
+    get: (key) => {
+      assert.ok(!key.startsWith('connection'), 'route must not repeat Connection authentication');
+      return f.ctx.get(key);
+    },
     effect: (setup) => { const dispose = setup(); effects.push(dispose); return dispose; },
     provide: (name, service) => { assert.equal(name, 'gitBranch'); provided = service; return () => { registrations.unprovided = true; }; },
     inject: (keys, callback) => callback({ ...ctx,
@@ -410,7 +433,14 @@ test('plugin provides the shared service, exact HTTP and tool registrations with
   apply(ctx);
   assert.ok(provided instanceof GitBranchService);
   assert.equal(registrations.route.kind, 'exact'); assert.equal(registrations.route.path, '/_dsh/git-branch');
+  assert.equal(registrations.route.auth, 'required');
   assert.equal(registrations.tool.name, 'git_branch');
+  const h = await httpFixture(t, provided, owner, registrations.route.handler);
+  const branches = await h.call('GET', '/_dsh/git-branch?session=current&action=branches');
+  assert.equal(branches.status, 200); assert.equal(branches.body.ok, true);
+  assert.deepEqual(branches.body.branches, ['feature', 'main']);
+  const switched = await h.call('POST', '/_dsh/git-branch', JSON.stringify({ sessionId: 'current', ...mutationOptions(branches.body.snapshot) }), jsonHeaders);
+  assert.equal(switched.body.ok, true); assert.equal(switched.body.snapshot.branch, 'feature');
   for (const cleanup of effects.reverse()) await cleanup();
   assert.equal(provided.disposed, true); assert.equal(registrations.unprovided, true);
   assert.equal(registrations.routeDisposed, true); assert.equal(registrations.toolDisposed, true);

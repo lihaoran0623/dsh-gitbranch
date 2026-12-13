@@ -23,7 +23,7 @@ export function apply(ctx) {
   }, 'git-branch: service');
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register({
-      kind: 'exact', path: ROUTE_PATH, handler: createHttpHandler(webCtx, service),
+      kind: 'exact', path: ROUTE_PATH, auth: 'required', handler: createHttpHandler(service),
     }), 'git-branch: HTTP');
   });
   ctx.inject(['tools'], (toolCtx) => {
@@ -58,20 +58,19 @@ export function createGitBranchTool(service) {
   };
 }
 
-export function createHttpHandler(ctx, service) {
-  return async (req, res) => {
+/** WebServer has already authenticated the request; never repeat Connection admission. */
+export function createHttpHandler(service) {
+  return async (req, res, peer) => {
     let action;
     try {
-      const connection = ctx.get('connection');
-      if (typeof connection?.admit !== 'function') return sendJson(res, 503, { ok: false, reason: 'authentication-unavailable' });
-      const admission = connection.admit(req);
-      if (admission?.rejection !== undefined) return sendJson(res, admission.rejection, { ok: false, reason: 'unauthorized' });
-      if (admission?.peer?.principal?.kind !== 'owner') return sendJson(res, 403, { ok: false, reason: 'forbidden' });
+      if (!peer) return sendJson(res, 503, { ok: false, reason: 'authentication-unavailable' });
+      if (peer.signal?.aborted) return sendJson(res, 401, { ok: false, reason: 'unauthorized' });
+      if (peer.principal?.kind !== 'owner') return sendJson(res, 403, { ok: false, reason: 'forbidden' });
       if (req.method === 'GET') {
         const url = new URL(String(req.url ?? '/'), 'http://localhost');
         action = url.searchParams.get('action') || 'status';
         if (!['status', 'branches'].includes(action)) return sendJson(res, 400, { ok: false, reason: 'invalid-action' });
-        return sendJson(res, 200, await service.run(url.searchParams.get('session'), { action }, admission.peer.signal));
+        return sendJson(res, 200, await service.run(url.searchParams.get('session'), { action }, peer.signal));
       }
       if (req.method !== 'POST') {
         res.setHeader('allow', 'GET, POST');
@@ -90,7 +89,7 @@ export function createHttpHandler(ctx, service) {
         return sendJson(res, 400, { ok: false, action: action ?? null, reason: 'invalid-request' });
       }
       const { sessionId, ...options } = body;
-      return sendJson(res, 200, await service.run(sessionId, options, admission.peer.signal));
+      return sendJson(res, 200, await service.run(sessionId, options, peer.signal));
     } catch (error) {
       return sendJson(res, error.status || 500, { ok: false, ...(req.method === 'POST' ? { action: action ?? null } : {}),
         reason: error.reason || 'internal-error', message: error instanceof Error ? error.message : String(error) });
